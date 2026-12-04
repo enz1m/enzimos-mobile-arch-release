@@ -1,0 +1,68 @@
+name: Deliver signed enzimOS Pacman repository
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing signed release with repository.tar.gz and its signature
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: pacman-mobile
+  cancel-in-progress: false
+jobs:
+  deliver:
+    if: github.repository == 'enz1m/enzimos-mobile-arch-release' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Fetch the reviewed snapshot and verify its release signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]] || exit 1
+          mkdir -m 700 "$RUNNER_TEMP/pacman-release"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/pacman-release" --pattern 'repository.tar.gz' --pattern 'repository.tar.gz.sig'
+          cd "$RUNNER_TEMP/pacman-release"
+          cp "$GITHUB_WORKSPACE/deploy/release-key.gpg" .
+          gpgv --keyring "$PWD/release-key.gpg" repository.tar.gz.sig repository.tar.gz
+      - name: Deliver and verify the active snapshot
+        env:
+          PACMAN_UPLOAD_TOKEN: ${{ secrets.PACMAN_UPLOAD_TOKEN }}
+          # The receiver's DNS-only hostname once the public one is proxied.
+          RECEIVER: https://mobile-packages-upload.enzim.dev
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_DELIVERY_TOKEN: ${{ secrets.CLOUDFLARE_DELIVERY_TOKEN }}
+        run: |
+          : "${R2_ENDPOINT:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}" "${CLOUDFLARE_DELIVERY_TOKEN:?}"
+          umask 077
+          upload_token="$RUNNER_TEMP/pacman-release/upload-token"
+          trap 'rm -f -- "$upload_token"' EXIT
+          printf '%s' "$PACMAN_UPLOAD_TOKEN" > "$upload_token"
+          bundle="$RUNNER_TEMP/pacman-release/repository.tar.gz"
+          python3 tools/repo_release.py upload --bundle "$bundle" --token-file "$upload_token" --url "$RECEIVER/api/v1/publish"
+          expected=$(sha256sum "$bundle" | cut -d ' ' -f 1)
+          curl --fail --silent --show-error "$RECEIVER/api/v1/current" |
+            jq -e --arg expected "$expected" '.release == $expected'
+      - name: Mirror the snapshot to object storage and switch the edge
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_DELIVERY_TOKEN: ${{ secrets.CLOUDFLARE_DELIVERY_TOKEN }}
+          RECEIVER: https://mobile-packages-upload.enzim.dev
+        run: |
+          python3 tools/pacman_mirror.py publish --bundle "$RUNNER_TEMP/pacman-release/repository.tar.gz" \
+            --keyring "$RUNNER_TEMP/pacman-release/release-key.gpg" --config deploy/delivery.json --resync-from "$RECEIVER"
+          python3 tools/delivery.py status --config deploy/delivery.json

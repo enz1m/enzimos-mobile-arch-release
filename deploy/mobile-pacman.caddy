@@ -1,0 +1,51 @@
+(mobile_pacman_read) {
+    header X-Content-Type-Options nosniff
+    header Strict-Transport-Security "max-age=31536000"
+    @other_methods not method GET HEAD
+    respond @other_methods 405
+
+    handle /api/v1/current {
+        reverse_proxy 127.0.0.1:8193
+    }
+    handle /enzimos-mobile-packages.asc {
+        root * /srv/enzimos-mobile-pacman/public
+        header Cache-Control no-store
+        file_server
+    }
+    @database path /enzimos-mobile/aarch64/enzimos-mobile.db /enzimos-mobile/aarch64/enzimos-mobile.db.sig /enzimos-mobile/aarch64/enzimos-mobile.files /enzimos-mobile/aarch64/enzimos-mobile.files.sig
+    handle @database {
+        uri strip_prefix /enzimos-mobile/aarch64
+        root * /srv/enzimos-mobile-pacman/state/current
+        header Cache-Control no-store
+        file_server
+    }
+    @package path_regexp ^/enzimos-mobile/aarch64/[A-Za-z0-9@_.+][A-Za-z0-9@_.+~:-]{0,210}\.pkg\.tar\.zst(\.sig)?$
+    handle @package {
+        uri strip_prefix /enzimos-mobile/aarch64
+        root * /srv/enzimos-mobile-pacman/state/packages
+        file_server
+    }
+    respond 404
+}
+
+mobile-packages.enzim.dev {
+    route {
+        import mobile_pacman_read
+    }
+}
+
+mobile-packages-upload.enzim.dev {
+    route {
+        @upload {
+            method POST
+            path /api/v1/publish
+        }
+        handle @upload {
+            request_body {
+                max_size 2000000000
+            }
+            reverse_proxy 127.0.0.1:8193
+        }
+        import mobile_pacman_read
+    }
+}
